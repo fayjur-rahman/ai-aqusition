@@ -331,6 +331,7 @@ export default function App() {
             <LeadsView
               leads={state.leads}
               suppressedEmails={suppressedEmails}
+              appPassword={appPassword}
               eligibleTodayCount={counts.readyToSend}
               isDemoData={state.isDemoData}
               onAddLead={handleAddLead}

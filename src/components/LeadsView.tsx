@@ -16,10 +16,12 @@ import {
 } from '../types';
 import { parseLeadsCsv, safeHttpUrl, serializeLeadsCsv } from '../utils/engine';
 import { STATUS_TEXT_CLASS } from './statusStyle';
+import { FindStoresPanel } from './FindStoresPanel';
 
 interface LeadsViewProps {
   leads: Lead[];
   suppressedEmails: string[];
+  appPassword: string;
   eligibleTodayCount: number;
   isDemoData: boolean;
   onAddLead: (lead: Lead) => void;
@@ -69,6 +71,7 @@ function downloadTextFile(filename: string, content: string, mime = 'text/csv;ch
 export function LeadsView({
   leads,
   suppressedEmails,
+  appPassword,
   eligibleTodayCount,
   isDemoData,
   onAddLead,
@@ -255,6 +258,13 @@ export function LeadsView({
           </div>
         </div>
       </div>
+
+      <FindStoresPanel
+        leads={leads}
+        suppressedEmails={suppressedEmails}
+        appPassword={appPassword}
+        onAddLeads={onImportLeads}
+      />
 
       <div className="bg-surface border border-border-hairline rounded-lg">
         <div className="flex flex-col gap-3 p-4 border-b border-border-hairline lg:flex-row lg:items-center lg:justify-between">

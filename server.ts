@@ -9,6 +9,12 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
+import {
+  buildDiscoverQuery,
+  filterDiscoveryCandidates,
+  hasShopifyMarker,
+  type SerperResultItem,
+} from './src/utils/discover.ts';
 
 dotenv.config();
 
@@ -39,6 +45,12 @@ const failedAuthBuckets = new Map<string, { count: number; resetAt: number }>();
 
 const GLOBAL_DAILY_MAX = 200;
 let globalDailyBucket: { dayKey: string; count: number } = { dayKey: '', count: 0 };
+
+const DISCOVER_DAILY_MAX = 20;
+let discoverDailyBucket: { dayKey: string; count: number } = { dayKey: '', count: 0 };
+
+const DISCOVER_MAX_CANDIDATES = 20;
+const DISCOVER_FETCH_CONCURRENCY = 4;
 
 const aiClient = process.env.GEMINI_API_KEY
   ? new GoogleGenAI({
@@ -148,10 +160,38 @@ export function checkGlobalDailyLimit(
   return { allowed: true, retryAfterSec: 0 };
 }
 
+export function checkDiscoverDailyLimit(
+  now = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  const date = new Date(now);
+  const dayKey = date.toISOString().slice(0, 10);
+
+  if (discoverDailyBucket.dayKey !== dayKey) {
+    discoverDailyBucket = { dayKey, count: 1 };
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  if (discoverDailyBucket.count >= DISCOVER_DAILY_MAX) {
+    const nextUtcMidnight = Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() + 1
+    );
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((nextUtcMidnight - now) / 1000)),
+    };
+  }
+
+  discoverDailyBucket.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 export function resetRateLimitersForTest(): void {
   researchRateBuckets.clear();
   failedAuthBuckets.clear();
   globalDailyBucket = { dayKey: '', count: 0 };
+  discoverDailyBucket = { dayKey: '', count: 0 };
 }
 
 function isPrivateOrReservedIp(ip: string): boolean {
@@ -443,33 +483,163 @@ async function startServer() {
     });
   });
 
-  app.post('/api/research', async (req, res) => {
+  function authorizeAppPassword(
+    req: express.Request,
+    res: express.Response,
+    disabledMessage: string
+  ): boolean {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const configuredPassword = process.env.APP_PASSWORD || '';
     if (IS_PROD && !configuredPassword) {
-      return res.status(503).json({
-        error: 'APP_PASSWORD is not configured on the server. Research requests are disabled in production until it is set.',
-      });
+      res.status(503).json({ error: disabledMessage });
+      return false;
     }
 
     if (configuredPassword) {
       const authLimit = checkAuthFailureLimit(clientIp);
       if (!authLimit.allowed) {
         res.setHeader('Retry-After', String(authLimit.retryAfterSec));
-        return res.status(429).json({
+        res.status(429).json({
           error: `Too many failed password attempts (10 within 15 minutes). Try again in about ${Math.ceil(
             authLimit.retryAfterSec / 60
           )} minutes.`,
         });
+        return false;
       }
 
       const suppliedPassword = String(req.get('x-app-password') || '');
       if (!suppliedPassword || !constantTimeEquals(configuredPassword, suppliedPassword)) {
         recordAuthFailure(clientIp);
-        return res.status(401).json({
+        res.status(401).json({
           error: 'Valid app password required. Enter it in Settings.',
         });
+        return false;
       }
+    }
+
+    return true;
+  }
+
+  app.post('/api/discover', async (req, res) => {
+    if (
+      !authorizeAppPassword(
+        req,
+        res,
+        'APP_PASSWORD is not configured on the server. Store discovery is disabled in production until it is set.'
+      )
+    ) {
+      return;
+    }
+
+    const serperKey = process.env.SERPER_KEY || '';
+    if (!serperKey) {
+      return res.status(503).json({
+        error: 'SERPER_KEY is not configured on the server.',
+      });
+    }
+
+    const body = req.body as {
+      keyword?: unknown;
+      existingDomains?: unknown;
+      suppressedDomains?: unknown;
+    };
+
+    const keyword = typeof body?.keyword === 'string' ? body.keyword.trim() : '';
+    if (!keyword) {
+      return res.status(400).json({ error: 'Enter a product keyword to search.' });
+    }
+    if (keyword.length > 120) {
+      return res.status(400).json({ error: 'Keyword must be 120 characters or fewer.' });
+    }
+
+    const daily = checkDiscoverDailyLimit();
+    if (!daily.allowed) {
+      res.setHeader('Retry-After', String(daily.retryAfterSec));
+      return res.status(429).json({
+        error: `Daily store search limit reached (${DISCOVER_DAILY_MAX} searches per day). Try again in about ${Math.ceil(
+          daily.retryAfterSec / 60
+        )} minutes.`,
+      });
+    }
+
+    const query = buildDiscoverQuery(keyword);
+    const existingDomains = Array.isArray(body?.existingDomains)
+      ? body.existingDomains.filter((d): d is string => typeof d === 'string').slice(0, 5000)
+      : [];
+    const suppressedDomains = Array.isArray(body?.suppressedDomains)
+      ? body.suppressedDomains.filter((d): d is string => typeof d === 'string').slice(0, 5000)
+      : [];
+
+    try {
+      const serperRes = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: {
+          'X-API-KEY': serperKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ q: query, gl: 'us' }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!serperRes.ok) {
+        return res.status(502).json({
+          error: `Serper search returned HTTP ${serperRes.status}.`,
+        });
+      }
+
+      const data = (await serperRes.json()) as { organic?: SerperResultItem[] };
+      const organic = Array.isArray(data?.organic) ? data.organic : [];
+
+      const { candidates, skipped } = filterDiscoveryCandidates(organic, {
+        existingDomains,
+        suppressedDomains,
+      });
+
+      const toCheck = candidates.slice(0, DISCOVER_MAX_CANDIDATES);
+      const verified: typeof candidates = [];
+      let notShopify = 0;
+
+      for (let i = 0; i < toCheck.length; i += DISCOVER_FETCH_CONCURRENCY) {
+        const batch = toCheck.slice(i, i + DISCOVER_FETCH_CONCURRENCY);
+        const batchResults = await Promise.all(
+          batch.map(async (candidate) => {
+            const html = await safeFetchPage(candidate.url);
+            return hasShopifyMarker(html) ? candidate : null;
+          })
+        );
+        for (const match of batchResults) {
+          if (match) {
+            verified.push(match);
+          } else {
+            notShopify += 1;
+          }
+        }
+      }
+
+      return res.json({
+        query,
+        results: verified,
+        skipped: {
+          ...skipped,
+          notShopify,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Store discovery failed.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/research', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (
+      !authorizeAppPassword(
+        req,
+        res,
+        'APP_PASSWORD is not configured on the server. Research requests are disabled in production until it is set.'
+      )
+    ) {
+      return;
     }
 
     const rate = checkRateLimit(clientIp);
@@ -625,10 +795,60 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
+
+    // Vite 8 still injects /@vite/client and attempts a WebSocket connection even with
+    // hmr: false / ws: false. Serving these minimal runtime helpers keeps CSS injection
+    // and module hot-context stubs working with zero WebSocket errors behind proxies.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, query) {
+  if (!url || !query) return url;
+  return url + (url.includes('?') ? '&' : '?') + query;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
