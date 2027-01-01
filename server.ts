@@ -33,6 +33,13 @@ const RATE_LIMIT_MAX = 30;
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const researchRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
+const FAILED_AUTH_MAX = 10;
+const FAILED_AUTH_WINDOW_MS = 15 * 60 * 1000;
+const failedAuthBuckets = new Map<string, { count: number; resetAt: number }>();
+
+const GLOBAL_DAILY_MAX = 200;
+let globalDailyBucket: { dayKey: string; count: number } = { dayKey: '', count: 0 };
+
 const aiClient = process.env.GEMINI_API_KEY
   ? new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
@@ -46,15 +53,23 @@ function constantTimeEquals(expected: string, provided: string): boolean {
   return crypto.timingSafeEqual(expectedHash, providedHash);
 }
 
-function checkRateLimit(ip: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
-  // Periodic pruning so expired IP entries do not accumulate unboundedly
-  if (researchRateBuckets.size > 500) {
-    for (const [key, bucket] of researchRateBuckets.entries()) {
-      if (bucket.resetAt <= now) {
-        researchRateBuckets.delete(key);
-      }
+function pruneExpiredBuckets(
+  buckets: Map<string, { count: number; resetAt: number }>,
+  now: number
+): void {
+  if (buckets.size <= 500) return;
+  for (const [key, bucket] of buckets.entries()) {
+    if (bucket.resetAt <= now) {
+      buckets.delete(key);
     }
   }
+}
+
+export function checkRateLimit(
+  ip: string,
+  now = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  pruneExpiredBuckets(researchRateBuckets, now);
 
   const existing = researchRateBuckets.get(ip);
   if (!existing || existing.resetAt <= now) {
@@ -71,6 +86,72 @@ function checkRateLimit(ip: string, now = Date.now()): { allowed: boolean; retry
 
   existing.count += 1;
   return { allowed: true, retryAfterSec: 0 };
+}
+
+export function checkAuthFailureLimit(
+  ip: string,
+  now = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  pruneExpiredBuckets(failedAuthBuckets, now);
+
+  const existing = failedAuthBuckets.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  if (existing.count >= FAILED_AUTH_MAX) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordAuthFailure(ip: string, now = Date.now()): void {
+  pruneExpiredBuckets(failedAuthBuckets, now);
+
+  const existing = failedAuthBuckets.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    failedAuthBuckets.set(ip, { count: 1, resetAt: now + FAILED_AUTH_WINDOW_MS });
+    return;
+  }
+
+  existing.count += 1;
+}
+
+export function checkGlobalDailyLimit(
+  now = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  const date = new Date(now);
+  const dayKey = date.toISOString().slice(0, 10);
+
+  if (globalDailyBucket.dayKey !== dayKey) {
+    globalDailyBucket = { dayKey, count: 1 };
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  if (globalDailyBucket.count >= GLOBAL_DAILY_MAX) {
+    const nextUtcMidnight = Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() + 1
+    );
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((nextUtcMidnight - now) / 1000)),
+    };
+  }
+
+  globalDailyBucket.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function resetRateLimitersForTest(): void {
+  researchRateBuckets.clear();
+  failedAuthBuckets.clear();
+  globalDailyBucket = { dayKey: '', count: 0 };
 }
 
 function isPrivateOrReservedIp(ip: string): boolean {
@@ -363,6 +444,7 @@ async function startServer() {
   });
 
   app.post('/api/research', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const configuredPassword = process.env.APP_PASSWORD || '';
     if (IS_PROD && !configuredPassword) {
       return res.status(503).json({
@@ -371,21 +453,41 @@ async function startServer() {
     }
 
     if (configuredPassword) {
+      const authLimit = checkAuthFailureLimit(clientIp);
+      if (!authLimit.allowed) {
+        res.setHeader('Retry-After', String(authLimit.retryAfterSec));
+        return res.status(429).json({
+          error: `Too many failed password attempts (10 within 15 minutes). Try again in about ${Math.ceil(
+            authLimit.retryAfterSec / 60
+          )} minutes.`,
+        });
+      }
+
       const suppliedPassword = String(req.get('x-app-password') || '');
       if (!suppliedPassword || !constantTimeEquals(configuredPassword, suppliedPassword)) {
+        recordAuthFailure(clientIp);
         return res.status(401).json({
           error: 'Valid app password required. Enter it in Settings.',
         });
       }
     }
 
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const rate = checkRateLimit(clientIp);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
       return res.status(429).json({
         error: `Rate limit exceeded (30 requests per hour per IP). Try again in about ${Math.ceil(
           rate.retryAfterSec / 60
+        )} minutes.`,
+      });
+    }
+
+    const daily = checkGlobalDailyLimit();
+    if (!daily.allowed) {
+      res.setHeader('Retry-After', String(daily.retryAfterSec));
+      return res.status(429).json({
+        error: `Global daily research cap reached (200 requests per day). Try again in about ${Math.ceil(
+          daily.retryAfterSec / 60
         )} minutes.`,
       });
     }
@@ -538,7 +640,12 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
