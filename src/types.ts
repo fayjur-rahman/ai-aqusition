@@ -105,6 +105,7 @@ export interface ResearchLogEntry {
   website: string;
   outcome: LeadStatus | 'ERROR' | 'RETRY';
   email: string;
+  source?: string;
   verification: string;
   ai_line: string;
   message: string;

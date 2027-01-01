@@ -190,6 +190,15 @@ export default function App() {
     }));
   };
 
+  const handleRetryNoEmailLeads = () => {
+    setState((prev) => ({
+      ...prev,
+      leads: prev.leads.map((l) =>
+        l.status === 'NO_EMAIL' ? { ...l, status: 'NEW' } : l
+      ),
+    }));
+  };
+
   const handleAppendResearchLog = (entry: ResearchLogEntry) => {
     setState((prev) => ({
       ...prev,
@@ -354,6 +363,7 @@ export default function App() {
               researchLogs={state.researchLogs}
               onAppendLog={handleAppendResearchLog}
               onUpdateLead={handleUpdateLead}
+              onRetryNoEmailLeads={handleRetryNoEmailLeads}
             />
           )}
 

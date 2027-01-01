@@ -15,6 +15,14 @@ import {
   hasShopifyMarker,
   type SerperResultItem,
 } from './src/utils/discover.ts';
+import {
+  FREEMAIL_FALLBACK_NOTE,
+  extractEmailsFromHtml,
+  findEmailAcrossPages,
+  hasNoSolicitationNotice,
+  isAllowedFreemailFallback,
+  isIgnoredEmail,
+} from './src/utils/emailFinder.ts';
 
 dotenv.config();
 
@@ -28,11 +36,7 @@ const ALLOWED_GEMINI_MODELS = new Set([
   'gemini-helium',
 ]);
 
-const EMAIL_EXTRACT_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const NO_SOLICIT_REGEX =
-  /no solicitation|no unsolicited|will not (give|sell|transfer)[^.]{0,60}address/i;
-
-const MAX_HTML_BYTES = 256 * 1024;
+export const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 7000;
 
 const RATE_LIMIT_MAX = 30;
@@ -375,7 +379,14 @@ function pinnedRequest(
   });
 }
 
-async function safeFetchPage(urlStr: string, redirectsLeft = 2): Promise<string> {
+interface SafeFetchResult {
+  html: string;
+  statusCode: number;
+  ok: boolean;
+  error?: string;
+}
+
+async function safeFetchPageWithStatus(urlStr: string, redirectsLeft = 2): Promise<SafeFetchResult> {
   try {
     let currentUrl = urlStr;
     for (let hop = 0; hop <= redirectsLeft; hop++) {
@@ -383,18 +394,37 @@ async function safeFetchPage(urlStr: string, redirectsLeft = 2): Promise<string>
       const res = await pinnedRequest(target);
 
       if (res.statusCode >= 300 && res.statusCode < 400) {
-        if (!res.location || hop === redirectsLeft) return '';
+        if (!res.location || hop === redirectsLeft) {
+          return {
+            html: '',
+            statusCode: res.statusCode,
+            ok: false,
+            error: res.location ? 'too many redirects' : 'empty redirect',
+          };
+        }
         currentUrl = new URL(res.location, target.url).toString();
         continue;
       }
 
-      if (res.statusCode < 200 || res.statusCode >= 300) return '';
-      return res.body;
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        return { html: '', statusCode: res.statusCode, ok: false };
+      }
+      return { html: res.body, statusCode: res.statusCode, ok: true };
     }
-    return '';
-  } catch {
-    return '';
+    return { html: '', statusCode: 0, ok: false, error: 'too many redirects' };
+  } catch (err) {
+    return {
+      html: '',
+      statusCode: 0,
+      ok: false,
+      error: err instanceof Error ? err.message : 'fetch failed',
+    };
   }
+}
+
+async function safeFetchPage(urlStr: string, redirectsLeft = 2): Promise<string> {
+  const res = await safeFetchPageWithStatus(urlStr, redirectsLeft);
+  return res.ok ? res.html : '';
 }
 
 function stripHtmlToText(html: string): string {
@@ -435,14 +465,17 @@ async function verifyWithReoon(email: string): Promise<{ status: string; rawOk: 
   }
 }
 
-function determineResearchOutcome(params: {
+export function determineResearchOutcome(params: {
   line: string;
   requireReview: boolean;
   reoonVerifiedSafe: boolean;
+  isFreemail?: boolean;
 }): { ok: boolean; outcome: 'READY' | 'REVIEW' } {
   const ok = Boolean(params.line) && !/^SKIP/i.test(params.line);
   const outcome: 'READY' | 'REVIEW' =
-    ok && !params.requireReview && params.reoonVerifiedSafe ? 'READY' : 'REVIEW';
+    ok && !params.requireReview && params.reoonVerifiedSafe && !params.isFreemail
+      ? 'READY'
+      : 'REVIEW';
   return { ok, outcome };
 }
 
@@ -681,12 +714,54 @@ async function startServer() {
       }
 
       const domain = rawSite ? extractDomain(rawSite) : '';
-      let html = '';
       let text = '';
+      let email = '';
+      let sourcePage = '';
+      let isFreemail = false;
 
       if (pastedText) {
-        html = pastedText;
         text = stripHtmlToText(pastedText);
+        if (hasNoSolicitationNotice(text)) {
+          return res.json({
+            outcome: 'NO_EMAIL',
+            email: existingEmail || '',
+            source: 'pasted text',
+            verification: 'no-solicitation',
+            ai_line: '',
+            message: 'Pasted text contains a no-solicitation notice.',
+            notes: 'no solicitation notice',
+          });
+        }
+
+        const extracted = extractEmailsFromHtml(pastedText, domain);
+        if (extracted.domainEmails.length > 0) {
+          email = extracted.domainEmails[0];
+          sourcePage = 'pasted text';
+        } else if (existingEmail && !isIgnoredEmail(existingEmail)) {
+          email = existingEmail;
+          sourcePage = 'existing lead';
+          isFreemail = isAllowedFreemailFallback(email);
+        } else {
+          const mailtoSet = new Set(extracted.mailtoEmails);
+          const qualifyingFreemail = extracted.freemailCandidates.find((c) => mailtoSet.has(c));
+          if (qualifyingFreemail) {
+            email = qualifyingFreemail;
+            sourcePage = 'pasted text (mailto)';
+            isFreemail = true;
+          }
+        }
+
+        if (!email) {
+          return res.json({
+            outcome: 'NO_EMAIL',
+            email: '',
+            source: 'pasted text',
+            verification: 'none-found',
+            ai_line: '',
+            message: 'Pasted text had no valid matching email address.',
+            notes: 'no domain email found',
+          });
+        }
       } else {
         try {
           await resolveAndValidatePublicUrl(rawSite);
@@ -696,42 +771,58 @@ async function startServer() {
           });
         }
         const normalizedSite = /^https?:\/\//i.test(rawSite) ? rawSite : `https://${rawSite}`;
-        const [homeHtml, contactHtml] = await Promise.all([
-          safeFetchPage(normalizedSite),
-          safeFetchPage(`${normalizedSite}/pages/contact`),
-        ]);
-        html = `${homeHtml} ${contactHtml}`;
-        text = stripHtmlToText(html);
+        const lookup = await findEmailAcrossPages({
+          baseUrl: normalizedSite,
+          storeDomain: domain,
+          fetchPage: (url) => safeFetchPageWithStatus(url),
+          stripHtml: stripHtmlToText,
+          existingEmail,
+        });
 
-        if (!text) {
+        text = stripHtmlToText(lookup.combinedHtml);
+
+        if (lookup.noSolicitation) {
+          return res.json({
+            outcome: 'NO_EMAIL',
+            email: existingEmail || '',
+            source: lookup.noSolicitationPage,
+            fetchedPages: lookup.fetchedPages,
+            verification: 'no-solicitation',
+            ai_line: '',
+            message: `Store page (${lookup.noSolicitationPage}) contains a no-solicitation notice.`,
+            notes: `no solicitation notice (${lookup.noSolicitationPage})`,
+          });
+        }
+
+        if (!lookup.fetchedAny) {
           return res.json({
             outcome: 'NO_EMAIL',
             email: existingEmail,
+            source: '',
+            fetchedPages: lookup.fetchedPages,
             verification: 'skipped',
             ai_line: '',
-            message:
-              'Could not fetch readable content from the website. You can paste page text manually to test personalization.',
-            notes: 'site unreachable or blocked',
+            message: `${lookup.diagnosticMessage} You can paste page text manually to test personalization.`,
+            notes: lookup.diagnosticMessage.slice(0, 140),
           });
         }
-      }
 
-      const found = (html.match(EMAIL_EXTRACT_REGEX) || []).map((e) => e.toLowerCase());
-      const domainMatch = domain ? found.find((e) => e.endsWith(`@${domain}`)) : '';
-      const email = (existingEmail || domainMatch || '').toLowerCase();
-      const noSolicit = NO_SOLICIT_REGEX.test(text);
+        if (!lookup.email) {
+          return res.json({
+            outcome: 'NO_EMAIL',
+            email: '',
+            source: '',
+            fetchedPages: lookup.fetchedPages,
+            verification: 'none-found',
+            ai_line: '',
+            message: lookup.diagnosticMessage,
+            notes: lookup.diagnosticMessage.slice(0, 140),
+          });
+        }
 
-      if (!email || noSolicit) {
-        return res.json({
-          outcome: 'NO_EMAIL',
-          email: existingEmail || '',
-          verification: noSolicit ? 'no-solicitation' : 'none-found',
-          ai_line: '',
-          message: noSolicit
-            ? 'Store page contains a no-solicitation notice.'
-            : 'No matching domain email found on the homepage or /pages/contact.',
-          notes: noSolicit ? 'no solicitation notice' : 'no domain email found',
-        });
+        email = lookup.email;
+        sourcePage = lookup.sourcePage;
+        isFreemail = lookup.isFreemail;
       }
 
       let verificationNote = 'verify: skipped (REOON_KEY unset)';
@@ -743,19 +834,21 @@ async function startServer() {
           return res.json({
             outcome: 'RETRY',
             email,
+            source: sourcePage,
             verification: 'retry',
             ai_line: '',
-            message: 'Reoon verification did not respond. Kept for retry.',
-            notes: 'verify failed, will retry',
+            message: `Found ${email} on ${sourcePage}, but Reoon verification did not respond. Kept for retry.`,
+            notes: isFreemail ? FREEMAIL_FALLBACK_NOTE : 'verify failed, will retry',
           });
         }
         if (reoon.status !== 'safe') {
           return res.json({
             outcome: 'INVALID',
             email,
+            source: sourcePage,
             verification: reoon.status,
             ai_line: '',
-            message: `Reoon returned "${reoon.status}" (requires "safe").`,
+            message: `Found ${email} on ${sourcePage}, but Reoon returned "${reoon.status}" (requires "safe").`,
             notes: `verify: ${reoon.status}`,
           });
         }
@@ -768,19 +861,26 @@ async function startServer() {
         line,
         requireReview,
         reoonVerifiedSafe,
+        isFreemail,
       });
+
+      const finalNotes = isFreemail ? FREEMAIL_FALLBACK_NOTE : verificationNote;
+      const sourcePrefix = sourcePage ? `Email found on ${sourcePage}. ` : '';
 
       return res.json({
         outcome,
         email,
+        source: sourcePage,
         verification: verificationNote,
         ai_line: ok ? line : '',
         message: !ok
-          ? 'Gemini returned SKIP (insufficient operational detail). Routed to REVIEW.'
+          ? `${sourcePrefix}Gemini returned SKIP (insufficient operational detail). Routed to REVIEW.`
+          : isFreemail
+          ? `${sourcePrefix}Routed to REVIEW (${FREEMAIL_FALLBACK_NOTE}).`
           : !reoonVerifiedSafe
-          ? 'Drafted personalized line and routed to REVIEW (Reoon verification is required for auto-READY).'
-          : `Drafted personalized line and routed to ${outcome}.`,
-        notes: verificationNote,
+          ? `${sourcePrefix}Drafted personalized line and routed to REVIEW (Reoon verification is required for auto-READY).`
+          : `${sourcePrefix}Drafted personalized line and routed to ${outcome}.`,
+        notes: finalNotes,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Research request failed.';

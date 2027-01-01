@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_HTML_BYTES,
   checkAuthFailureLimit,
   checkDiscoverDailyLimit,
   checkGlobalDailyLimit,
+  determineResearchOutcome,
   recordAuthFailure,
   resetRateLimitersForTest,
 } from './server';
@@ -67,4 +69,28 @@ test('discover daily cap allows 20 searches per UTC day independently of researc
   // Next UTC day resets the discover counter
   const day2 = Date.UTC(2027, 0, 2, 0, 0, 1);
   assert.equal(checkDiscoverDailyLimit(day2).allowed, true);
+});
+
+test('research page limit is 2 MB and freemail leads always route to REVIEW', () => {
+  assert.equal(MAX_HTML_BYTES, 2 * 1024 * 1024);
+
+  assert.deepEqual(
+    determineResearchOutcome({
+      line: 'Your checkout page omits shipping transit estimates.',
+      requireReview: false,
+      reoonVerifiedSafe: true,
+      isFreemail: true,
+    }),
+    { ok: true, outcome: 'REVIEW' }
+  );
+
+  assert.deepEqual(
+    determineResearchOutcome({
+      line: 'Your checkout page omits shipping transit estimates.',
+      requireReview: false,
+      reoonVerifiedSafe: true,
+      isFreemail: false,
+    }),
+    { ok: true, outcome: 'READY' }
+  );
 });

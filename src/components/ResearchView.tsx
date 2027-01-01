@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Loader2, Play, XCircle } from 'lucide-react';
+import { Check, Loader2, Play, RotateCcw, XCircle } from 'lucide-react';
 import {
   LEAD_STATUS_LABELS,
   type EngineConfig,
@@ -18,6 +18,7 @@ interface ResearchViewProps {
   researchLogs: ResearchLogEntry[];
   onAppendLog: (entry: ResearchLogEntry) => void;
   onUpdateLead: (leadId: string, changes: Partial<Lead>) => void;
+  onRetryNoEmailLeads: () => void;
 }
 
 export function ResearchView({
@@ -28,6 +29,7 @@ export function ResearchView({
   researchLogs,
   onAppendLog,
   onUpdateLead,
+  onRetryNoEmailLeads,
 }: ResearchViewProps) {
   const [running, setRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -36,6 +38,7 @@ export function ResearchView({
   const [testingSingle, setTestingSingle] = useState(false);
 
   const newLeads = leads.filter((l) => l.status === 'NEW' && l.website);
+  const noEmailCount = leads.filter((l) => l.status === 'NO_EMAIL').length;
   const batchQueue = newLeads.slice(0, Math.max(1, config.RESEARCH_LIMIT));
   const reviewQueue = leads.filter((l) => l.status === 'REVIEW');
 
@@ -63,6 +66,7 @@ export function ResearchView({
       error?: string;
       outcome?: LeadStatus | 'RETRY';
       email?: string;
+      source?: string;
       verification?: string;
       ai_line?: string;
       message?: string;
@@ -99,6 +103,7 @@ export function ResearchView({
       website: lead.website,
       outcome: data.outcome || 'ERROR',
       email: data.email || lead.email,
+      source: data.source || '',
       verification: data.verification || '—',
       ai_line: data.ai_line || '',
       message: data.message || '',
@@ -159,24 +164,36 @@ export function ResearchView({
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={batchQueue.length === 0 || running}
-            onClick={handleRunBatch}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-accent rounded-md hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {running ? (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Researching...</span>
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5" />
-                <span>Run batch ({batchQueue.length})</span>
-              </>
-            )}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={noEmailCount === 0 || running}
+              onClick={onRetryNoEmailLeads}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Retry no-email leads ({noEmailCount})</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={batchQueue.length === 0 || running}
+              onClick={handleRunBatch}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-accent rounded-md hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {running ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Researching...</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  <span>Run batch ({batchQueue.length})</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {integrationStatus.appPasswordRequired && !appPassword && (
@@ -404,7 +421,12 @@ export function ResearchView({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-ink-secondary">
-                      {log.email || '—'}
+                      <div>{log.email || '—'}</div>
+                      {log.source && (
+                        <div className="text-[11px] text-ink-muted font-sans mt-0.5">
+                          from {log.source}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-4 text-ink-secondary">
                       {log.ai_line || log.message}
