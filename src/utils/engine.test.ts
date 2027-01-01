@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addDaysToDateString,
+  buildDryRunLogs,
   buildEmailMessage,
   classifyInboxMatch,
   evaluateSequenceQueue,
@@ -10,6 +11,7 @@ import {
   generateAppsScript,
   hasNoSolicitationNotice,
   parseLeadsCsv,
+  resolveResearchOutcome,
   safeHttpUrl,
   sanitizeFormulaCell,
   serializeLeadsCsv,
@@ -177,4 +179,100 @@ test('generateAppsScript injects configured values safely', () => {
   assert.ok(script.includes('DAILY_LIMIT: 10'));
   assert.ok(script.includes('GEMINI_MODEL: "gemini-3.5-flash-lite"'));
   assert.ok(script.includes('SEND_ENABLED: false'));
+});
+
+test('item 1: buildDryRunLogs only emits DRY_RUN logs and never mutates leads even when SEND_ENABLED is true', () => {
+  const lead: Lead = {
+    lead_id: 'L-500',
+    company: 'Harbor Goods',
+    website: 'https://harborgoods.example.com',
+    country: 'US',
+    first_name: 'Maya',
+    email: 'maya@harborgoods.example.com',
+    status: 'READY',
+    ai_line: 'Your shipping table omits estimated transit days.',
+    step: 0,
+    last_sent: '',
+    next_due: '',
+    notes: '',
+  };
+  const snapshot = structuredClone(lead);
+  const cfgWithSendEnabled: EngineConfig = { ...TEST_CONFIG, SEND_ENABLED: true };
+  const logs = buildDryRunLogs([lead], cfgWithSendEnabled, '09:30 AM');
+
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].mode, 'DRY_RUN');
+  assert.equal(logs[0].step, 1);
+  assert.equal(logs[0].subject, 'ops help for Harbor Goods');
+  assert.deepEqual(lead, snapshot);
+});
+
+test('item 3: resolveResearchOutcome allows READY only when requireReview is false AND Reoon returned safe', () => {
+  assert.deepEqual(
+    resolveResearchOutcome({
+      line: 'Your size guide sits on a separate blog page.',
+      requireReview: false,
+      reoonVerifiedSafe: true,
+    }),
+    { ok: true, outcome: 'READY' }
+  );
+
+  // Missing REOON_KEY / unverified email must stay REVIEW even when requireReview is false
+  assert.deepEqual(
+    resolveResearchOutcome({
+      line: 'Your size guide sits on a separate blog page.',
+      requireReview: false,
+      reoonVerifiedSafe: false,
+    }),
+    { ok: true, outcome: 'REVIEW' }
+  );
+
+  assert.deepEqual(
+    resolveResearchOutcome({
+      line: 'Your size guide sits on a separate blog page.',
+      requireReview: true,
+      reoonVerifiedSafe: true,
+    }),
+    { ok: true, outcome: 'REVIEW' }
+  );
+
+  assert.deepEqual(
+    resolveResearchOutcome({
+      line: 'SKIP',
+      requireReview: false,
+      reoonVerifiedSafe: true,
+    }),
+    { ok: false, outcome: 'REVIEW' }
+  );
+});
+
+test('item 6: parseLeadsCsv skips case-insensitive duplicates in leads, in file, and in Suppression', () => {
+  const csv = [
+    'company,website,country,first_name,email',
+    'New Store,https://new.example.com,US,Eva,Eva@New.Example.com',
+    'Dup In File,https://dupfile.example.com,US,Eva,eva@new.example.com',
+    'Existing Store,https://existing.example.com,US,Sam,SAM@Existing.Example.com',
+    'Suppressed Store,https://blocked.example.com,US,Lee,Blocked@Stop.Example.com',
+    'Another Valid,https://valid2.example.com,US,Kai,kai@valid2.example.com',
+    ',,',
+  ].join('\n');
+
+  const result = parseLeadsCsv(csv, {
+    existingEmails: ['sam@existing.example.com'],
+    suppressedEmails: ['blocked@stop.example.com'],
+  });
+
+  assert.equal(result.leads.length, 2);
+  assert.deepEqual(
+    result.leads.map((l) => l.email),
+    ['eva@new.example.com', 'kai@valid2.example.com']
+  );
+  assert.deepEqual(result.skipped, {
+    total: 4,
+    duplicatesInFile: 1,
+    duplicatesExisting: 1,
+    suppressed: 1,
+    empty: 1,
+  });
+  assert.equal(result.errors.length, 4);
 });

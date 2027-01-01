@@ -24,7 +24,7 @@ import { SequenceView } from './components/SequenceView';
 import { SuppressionView } from './components/SuppressionView';
 import { SettingsView } from './components/SettingsView';
 
-const STORAGE_KEY = 'outreach_ledger_state_v1';
+const STORAGE_KEY = 'outreach_ledger_state_v2';
 
 interface StoredState {
   leads: Lead[];
@@ -33,34 +33,36 @@ interface StoredState {
   sendLogs: SendLogEntry[];
   researchLogs: ResearchLogEntry[];
   inboxMessages: InboxMessage[];
+  isDemoData: boolean;
+}
+
+function createEmptyState(config: EngineConfig = DEFAULT_CONFIG): StoredState {
+  return {
+    leads: [],
+    suppression: [],
+    config,
+    sendLogs: [],
+    researchLogs: [],
+    inboxMessages: [],
+    isDemoData: false,
+  };
 }
 
 function loadInitialState(): StoredState {
-  const today = formatDateInTz(new Date(), DEFAULT_CONFIG.TZ);
-  const fallback: StoredState = {
-    leads: createSeedLeads(today),
-    suppression: createSeedSuppression(today),
-    config: DEFAULT_CONFIG,
-    sendLogs: [],
-    researchLogs: [],
-    inboxMessages: createSampleInboxMessages(today),
-  };
+  const fallback = createEmptyState(DEFAULT_CONFIG);
 
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<StoredState>;
     return {
-      leads: Array.isArray(parsed.leads) ? parsed.leads : fallback.leads,
-      suppression: Array.isArray(parsed.suppression)
-        ? parsed.suppression
-        : fallback.suppression,
+      leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+      suppression: Array.isArray(parsed.suppression) ? parsed.suppression : [],
       config: parsed.config ? { ...DEFAULT_CONFIG, ...parsed.config } : DEFAULT_CONFIG,
       sendLogs: Array.isArray(parsed.sendLogs) ? parsed.sendLogs : [],
       researchLogs: Array.isArray(parsed.researchLogs) ? parsed.researchLogs : [],
-      inboxMessages: Array.isArray(parsed.inboxMessages)
-        ? parsed.inboxMessages
-        : fallback.inboxMessages,
+      inboxMessages: Array.isArray(parsed.inboxMessages) ? parsed.inboxMessages : [],
+      isDemoData: Boolean(parsed.isDemoData),
     };
   } catch {
     return fallback;
@@ -95,9 +97,12 @@ export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('leads');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  // Held strictly in memory; never written to localStorage or exports.
+  const [appPassword, setAppPassword] = useState('');
   const [integrationStatus, setIntegrationStatus] = useState<ServerIntegrationStatus>({
     geminiConfigured: false,
     reoonConfigured: false,
+    appPasswordRequired: false,
   });
 
   useEffect(() => {
@@ -112,11 +117,12 @@ export default function App() {
     let active = true;
     fetch('/api/status')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: ServerIntegrationStatus | null) => {
+      .then((data: Partial<ServerIntegrationStatus> | null) => {
         if (active && data) {
           setIntegrationStatus({
             geminiConfigured: Boolean(data.geminiConfigured),
             reoonConfigured: Boolean(data.reoonConfigured),
+            appPasswordRequired: Boolean(data.appPasswordRequired),
           });
         }
       })
@@ -148,6 +154,11 @@ export default function App() {
       suppression: state.suppression.length,
     };
   }, [state.leads, state.suppression, state.config]);
+
+  const suppressedEmails = useMemo(
+    () => state.suppression.map((s) => s.email),
+    [state.suppression]
+  );
 
   const handleAddLead = (lead: Lead) => {
     setState((prev) => ({ ...prev, leads: [lead, ...prev.leads] }));
@@ -186,21 +197,11 @@ export default function App() {
     }));
   };
 
-  const handleApplySendBatch = (
-    updates: Array<{ leadId: string; changes: Partial<Lead> }>,
-    logs: SendLogEntry[]
-  ) => {
-    setState((prev) => {
-      const updateMap = new Map(updates.map((u) => [u.leadId, u.changes]));
-      return {
-        ...prev,
-        leads: prev.leads.map((l) => {
-          const patch = updateMap.get(l.lead_id);
-          return patch ? { ...l, ...patch } : l;
-        }),
-        sendLogs: [...logs, ...prev.sendLogs].slice(0, 100),
-      };
-    });
+  const handleAppendSendLogs = (logs: SendLogEntry[]) => {
+    setState((prev) => ({
+      ...prev,
+      sendLogs: [...logs, ...prev.sendLogs].slice(0, 100),
+    }));
   };
 
   const handleApplyInboxMatches = (
@@ -245,16 +246,21 @@ export default function App() {
     }));
   };
 
-  const handleResetDemoData = () => {
-    const today = formatDateInTz(new Date(), DEFAULT_CONFIG.TZ);
-    setState({
+  const handleLoadDemoData = () => {
+    const today = formatDateInTz(new Date(), state.config.TZ);
+    setState((prev) => ({
+      ...prev,
       leads: createSeedLeads(today),
       suppression: createSeedSuppression(today),
-      config: DEFAULT_CONFIG,
       sendLogs: [],
       researchLogs: [],
       inboxMessages: createSampleInboxMessages(today),
-    });
+      isDemoData: true,
+    }));
+  };
+
+  const handleClearDemoData = () => {
+    setState((prev) => createEmptyState(prev.config));
   };
 
   const meta = VIEW_META[activeView];
@@ -289,7 +295,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -305,16 +311,33 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-8 py-6 max-w-[1280px] w-full">
-          <p className="text-sm text-ink-muted mb-6">{meta.subtitle}</p>
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
+            <p className="text-sm text-ink-muted">{meta.subtitle}</p>
+            {state.isDemoData && (
+              <div className="flex items-center gap-3 text-xs">
+                <span className="text-amber-800 font-medium">Demo data loaded</span>
+                <button
+                  type="button"
+                  onClick={handleClearDemoData}
+                  className="px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 rounded-md bg-surface hover:bg-red-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Clear demo data
+                </button>
+              </div>
+            )}
+          </div>
 
           {activeView === 'leads' && (
             <LeadsView
               leads={state.leads}
+              suppressedEmails={suppressedEmails}
               eligibleTodayCount={counts.readyToSend}
+              isDemoData={state.isDemoData}
               onAddLead={handleAddLead}
               onImportLeads={handleImportLeads}
               onUpdateLead={handleUpdateLead}
               onDeleteLead={handleDeleteLead}
+              onLoadDemoData={handleLoadDemoData}
               addModalOpen={addModalOpen}
               onOpenAddModal={() => setAddModalOpen(true)}
               onCloseAddModal={() => setAddModalOpen(false)}
@@ -326,6 +349,7 @@ export default function App() {
               leads={state.leads}
               config={state.config}
               integrationStatus={integrationStatus}
+              appPassword={appPassword}
               researchLogs={state.researchLogs}
               onAppendLog={handleAppendResearchLog}
               onUpdateLead={handleUpdateLead}
@@ -340,7 +364,7 @@ export default function App() {
               sendLogs={state.sendLogs}
               inboxMessages={state.inboxMessages}
               onAddInboxMessage={handleAddInboxMessage}
-              onApplySendBatch={handleApplySendBatch}
+              onAppendSendLogs={handleAppendSendLogs}
               onApplyInboxMatches={handleApplyInboxMatches}
             />
           )}
@@ -349,6 +373,7 @@ export default function App() {
             <SuppressionView
               entries={state.suppression}
               timezone={state.config.TZ}
+              isDemoData={state.isDemoData}
               onAdd={handleAddSuppression}
               onRemove={handleRemoveSuppression}
             />
@@ -357,8 +382,12 @@ export default function App() {
           {activeView === 'settings' && (
             <SettingsView
               config={state.config}
+              appPassword={appPassword}
+              onChangeAppPassword={setAppPassword}
+              isDemoData={state.isDemoData}
               onChangeConfig={(next) => setState((prev) => ({ ...prev, config: next }))}
-              onResetDemoData={handleResetDemoData}
+              onLoadDemoData={handleLoadDemoData}
+              onClearDemoData={handleClearDemoData}
             />
           )}
         </main>

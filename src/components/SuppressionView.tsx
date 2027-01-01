@@ -6,6 +6,7 @@ import { formatDateInTz, serializeSuppressionCsv } from '../utils/engine';
 interface SuppressionViewProps {
   entries: SuppressionEntry[];
   timezone: string;
+  isDemoData: boolean;
   onAdd: (entry: SuppressionEntry) => void;
   onRemove: (email: string) => void;
 }
@@ -13,6 +14,7 @@ interface SuppressionViewProps {
 export function SuppressionView({
   entries,
   timezone,
+  isDemoData,
   onAdd,
   onRemove,
 }: SuppressionViewProps) {
@@ -50,6 +52,7 @@ export function SuppressionView({
   };
 
   const handleExport = () => {
+    if (isDemoData) return;
     const blob = new Blob([serializeSuppressionCsv(entries)], {
       type: 'text/csv;charset=utf-8',
     });
@@ -130,13 +133,20 @@ export function SuppressionView({
           </div>
           <button
             type="button"
+            disabled={isDemoData}
             onClick={handleExport}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink whitespace-nowrap shrink-0 cursor-pointer"
+            title={isDemoData ? 'Clear demo data before exporting CSV' : undefined}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
             <span>Export CSV</span>
           </button>
         </div>
+        {isDemoData && (
+          <div className="px-6 py-2.5 text-xs text-amber-800 bg-amber-50 border-b border-amber-200">
+            CSV export is disabled while demo data is loaded. Clear demo data to export your own list.
+          </div>
+        )}
 
         <table className="w-full text-left border-collapse text-sm">
           <thead>

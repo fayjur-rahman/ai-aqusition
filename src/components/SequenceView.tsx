@@ -10,8 +10,7 @@ import {
   type SuppressionEntry,
 } from '../types';
 import {
-  STEP_GAPS_DAYS,
-  addDaysToDateString,
+  buildDryRunLogs,
   buildEmailMessage,
   classifyInboxMatch,
   evaluateSequenceQueue,
@@ -27,10 +26,7 @@ interface SequenceViewProps {
   sendLogs: SendLogEntry[];
   inboxMessages: InboxMessage[];
   onAddInboxMessage: (msg: InboxMessage) => void;
-  onApplySendBatch: (
-    updates: Array<{ leadId: string; changes: Partial<Lead> }>,
-    logs: SendLogEntry[]
-  ) => void;
+  onAppendSendLogs: (logs: SendLogEntry[]) => void;
   onApplyInboxMatches: (
     updates: Array<{ leadId: string; changes: Partial<Lead> }>,
     newSuppressions: SuppressionEntry[]
@@ -44,14 +40,14 @@ export function SequenceView({
   sendLogs,
   inboxMessages,
   onAddInboxMessage,
-  onApplySendBatch,
+  onAppendSendLogs,
   onApplyInboxMatches,
 }: SequenceViewProps) {
   const now = new Date();
   const today = formatDateInTz(now, config.TZ);
   const actualWeekend = isWeekendInTz(now, config.TZ);
 
-  const [simulateWeekday, setSimulateWeekday] = useState(actualWeekend);
+  const [simulateWeekday, setSimulateWeekday] = useState(false);
   const [selectedLeadId, setSelectedLeadId] = useState<string>('');
   const [inboxResult, setInboxResult] = useState<string>('');
 
@@ -77,48 +73,12 @@ export function SequenceView({
 
   const handleRunSequence = () => {
     if (evaluation.eligible.length === 0) return;
-    const isDryRun = !config.SEND_ENABLED;
     const timestamp = new Date().toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
     });
-
-    const logs: SendLogEntry[] = [];
-    const updates: Array<{ leadId: string; changes: Partial<Lead> }> = [];
-
-    for (const lead of evaluation.eligible) {
-      const step = Number(lead.step || 0);
-      const msg = buildEmailMessage(lead, step, config);
-
-      logs.push({
-        id: `${lead.lead_id}-${Date.now()}-${step}`,
-        timestamp,
-        lead_id: lead.lead_id,
-        company: lead.company,
-        email: lead.email,
-        step: step + 1,
-        mode: isDryRun ? 'DRY_RUN' : 'QUEUED',
-        subject: msg.subject,
-        body: msg.body,
-      });
-
-      if (!isDryRun) {
-        const gap = STEP_GAPS_DAYS[step] ?? 0;
-        const nextStatus = `SENT${step + 1}` as LeadStatus;
-        updates.push({
-          leadId: lead.lead_id,
-          changes: {
-            status: nextStatus,
-            step: step + 1,
-            last_sent: today,
-            next_due: gap ? addDaysToDateString(today, gap) : '',
-            notes: gap ? `Queued step ${step + 1}` : 'Sequence complete',
-          },
-        });
-      }
-    }
-
-    onApplySendBatch(updates, logs);
+    const logs = buildDryRunLogs(evaluation.eligible, config, timestamp);
+    onAppendSendLogs(logs);
   };
 
   const handleScanInbox = () => {
@@ -187,7 +147,7 @@ export function SequenceView({
             <p className="mt-1 text-xs text-ink-muted">
               Today <span className="font-mono tabular-nums">{today}</span>
               <span className="mx-1.5" aria-hidden="true">·</span>
-              Mode <span className="font-medium text-ink-secondary">{config.SEND_ENABLED ? 'Advance sequence' : 'Dry run'}</span>
+              Mode <span className="font-medium text-ink-secondary">Dry-run preview only</span>
               <span className="mx-1.5" aria-hidden="true">·</span>
               <span className="tabular-nums">{evaluation.eligible.length}</span> of{' '}
               <span className="tabular-nums">{config.DAILY_LIMIT}</span> daily cap
@@ -216,17 +176,13 @@ export function SequenceView({
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-accent rounded-md hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Play className="h-3.5 w-3.5" />
-              <span>
-                {config.SEND_ENABLED
-                  ? `Queue & advance (${evaluation.eligible.length})`
-                  : `Run dry preview (${evaluation.eligible.length})`}
-              </span>
+              <span>Run dry preview ({evaluation.eligible.length})</span>
             </button>
           </div>
         </div>
 
         <p className="mt-3 text-xs text-ink-muted">
-          Emails are not dispatched from the browser. When SEND_ENABLED is enabled in Settings, running this advances lead steps with the exact 3 / 5 / 0 day cadence so you can export or mirror your live Gmail Apps Script.
+          Running the sequence here only writes dry-run preview logs and never marks leads as sent or changes status, step, last_sent, or next_due. The SEND_ENABLED setting only affects the exported Google Apps Script (.gs).
         </p>
       </div>
 
@@ -265,7 +221,7 @@ export function SequenceView({
                       {LEAD_STATUS_LABELS[lead.status]}
                     </div>
                     <div className="font-mono text-[11px] text-ink-muted tabular-nums">
-                      Will send step {lead.step + 1}
+                      Preview step {lead.step + 1}
                     </div>
                   </div>
                 </button>
@@ -371,6 +327,11 @@ export function SequenceView({
                 <p className="text-ink-muted leading-relaxed">{msg.body}</p>
               </div>
             ))}
+            {inboxMessages.length === 0 && (
+              <div className="p-4 text-xs text-ink-muted">
+                No messages in the simulated inbox yet. Add a test message or load demo data.
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleAddSimulatedMsg} className="space-y-3">
@@ -425,7 +386,7 @@ export function SequenceView({
       {sendLogs.length > 0 && (
         <div className="bg-surface border border-border-hairline rounded-lg overflow-hidden">
           <div className="px-6 py-3.5 border-b border-border-hairline">
-            <h3 className="text-sm font-semibold text-ink">Run history</h3>
+            <h3 className="text-sm font-semibold text-ink">Dry-run history</h3>
           </div>
           <div className="divide-y divide-border-hairline">
             {sendLogs.map((log) => (
@@ -433,9 +394,7 @@ export function SequenceView({
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className="font-mono tabular-nums text-ink-muted">{log.timestamp}</span>
                   <span aria-hidden="true" className="text-ink-muted">·</span>
-                  <span className={log.mode === 'DRY_RUN' ? 'text-amber-700 font-medium' : 'text-teal-700 font-medium'}>
-                    {log.mode === 'DRY_RUN' ? 'Dry run' : 'Queued'}
-                  </span>
+                  <span className="text-amber-700 font-medium">Dry run</span>
                   <span aria-hidden="true" className="text-ink-muted">·</span>
                   <span className="font-medium text-ink">{log.company}</span>
                   <span aria-hidden="true" className="text-ink-muted">·</span>

@@ -1,5 +1,8 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -26,12 +29,49 @@ const NO_SOLICIT_REGEX =
 const MAX_HTML_BYTES = 256 * 1024;
 const FETCH_TIMEOUT_MS = 7000;
 
+const RATE_LIMIT_MAX = 30;
+const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const researchRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
 const aiClient = process.env.GEMINI_API_KEY
   ? new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     })
   : null;
+
+function constantTimeEquals(expected: string, provided: string): boolean {
+  const expectedHash = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const providedHash = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedHash, providedHash);
+}
+
+function checkRateLimit(ip: string, now = Date.now()): { allowed: boolean; retryAfterSec: number } {
+  // Periodic pruning so expired IP entries do not accumulate unboundedly
+  if (researchRateBuckets.size > 500) {
+    for (const [key, bucket] of researchRateBuckets.entries()) {
+      if (bucket.resetAt <= now) {
+        researchRateBuckets.delete(key);
+      }
+    }
+  }
+
+  const existing = researchRateBuckets.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    researchRateBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  if (existing.count >= RATE_LIMIT_MAX) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+
+  existing.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 function isPrivateOrReservedIp(ip: string): boolean {
   const version = net.isIP(ip);
@@ -51,7 +91,12 @@ function isPrivateOrReservedIp(ip: string): boolean {
     const lower = ip.toLowerCase();
     if (lower === '::' || lower === '::1') return true;
     if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-    if (lower.startsWith('fe80') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+    if (
+      lower.startsWith('fe80') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb')
+    ) {
       return true;
     }
     if (lower.startsWith('::ffff:')) {
@@ -62,7 +107,13 @@ function isPrivateOrReservedIp(ip: string): boolean {
   return true;
 }
 
-async function validatePublicUrl(rawUrl: string): Promise<URL> {
+interface ValidatedTarget {
+  url: URL;
+  pinnedIp: string;
+  pinnedFamily: 4 | 6;
+}
+
+async function resolveAndValidatePublicUrl(rawUrl: string): Promise<ValidatedTarget> {
   const trimmed = String(rawUrl || '').trim();
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   let parsed: URL;
@@ -81,14 +132,15 @@ async function validatePublicUrl(rawUrl: string): Promise<URL> {
     throw new Error('Private or local addresses are not allowed.');
   }
 
-  if (net.isIP(host)) {
+  const ipVersion = net.isIP(host);
+  if (ipVersion) {
     if (isPrivateOrReservedIp(host)) {
       throw new Error('Private or reserved IP addresses are not allowed.');
     }
-    return parsed;
+    return { url: parsed, pinnedIp: host, pinnedFamily: ipVersion === 6 ? 6 : 4 };
   }
 
-  let records: Array<{ address: string }>;
+  let records: Array<{ address: string; family: number }>;
   try {
     records = await dns.lookup(host, { all: true });
   } catch {
@@ -97,57 +149,128 @@ async function validatePublicUrl(rawUrl: string): Promise<URL> {
   if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
     throw new Error('Domain resolves to a private or reserved network address.');
   }
-  return parsed;
+
+  const chosen = records[0];
+  return {
+    url: parsed,
+    pinnedIp: chosen.address,
+    pinnedFamily: chosen.family === 6 ? 6 : 4,
+  };
 }
 
-async function readLimitedText(response: Response): Promise<string> {
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let total = 0;
-  let result = '';
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_HTML_BYTES) {
-        result += decoder.decode(value.slice(0, MAX_HTML_BYTES - (total - value.byteLength)), {
-          stream: false,
+function pinnedRequest(
+  target: ValidatedTarget
+): Promise<{ statusCode: number; location: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = target.url.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const defaultPort = isHttps ? 443 : 80;
+    const port = target.url.port ? Number(target.url.port) : defaultPort;
+    const reqPath = `${target.url.pathname || '/'}${target.url.search || ''}`;
+
+    // Pin the socket lookup strictly to the already-validated IP so DNS rebinding cannot redirect it.
+    const pinnedLookup = (
+      _hostname: string,
+      _options: unknown,
+      callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void
+    ) => {
+      callback(null, target.pinnedIp, target.pinnedFamily);
+    };
+
+    const req = transport.request(
+      {
+        host: target.pinnedIp,
+        port,
+        path: reqPath,
+        method: 'GET',
+        timeout: FETCH_TIMEOUT_MS,
+        lookup: pinnedLookup as never,
+        servername: isHttps ? target.url.hostname : undefined,
+        headers: {
+          Host: target.url.host,
+          'User-Agent': 'OutreachLedgerResearch/1.0',
+          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1',
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const statusCode = res.statusCode || 0;
+        const locationHeader = res.headers.location;
+        const location = Array.isArray(locationHeader) ? locationHeader[0] || '' : locationHeader || '';
+
+        if (statusCode >= 300 && statusCode < 400) {
+          res.resume();
+          resolve({ statusCode, location, body: '' });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let finished = false;
+
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          resolve({
+            statusCode,
+            location,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          if (finished) return;
+          const remaining = MAX_HTML_BYTES - total;
+          if (remaining <= 0) {
+            res.destroy();
+            done();
+            return;
+          }
+          if (chunk.length > remaining) {
+            chunks.push(chunk.subarray(0, remaining));
+            total += remaining;
+            res.destroy();
+            done();
+            return;
+          }
+          chunks.push(chunk);
+          total += chunk.length;
         });
-        await reader.cancel();
-        break;
+
+        res.on('end', done);
+        res.on('error', () => done());
       }
-      result += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return result;
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out.'));
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    req.end();
+  });
 }
 
 async function safeFetchPage(urlStr: string, redirectsLeft = 2): Promise<string> {
   try {
-    const validated = await validatePublicUrl(urlStr);
-    const res = await fetch(validated.toString(), {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        'User-Agent': 'OutreachLedgerResearch/1.0',
-        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1',
-      },
-    });
+    let currentUrl = urlStr;
+    for (let hop = 0; hop <= redirectsLeft; hop++) {
+      const target = await resolveAndValidatePublicUrl(currentUrl);
+      const res = await pinnedRequest(target);
 
-    if (res.status >= 300 && res.status < 400 && redirectsLeft > 0) {
-      const location = res.headers.get('location');
-      if (!location) return '';
-      const nextUrl = new URL(location, validated).toString();
-      return safeFetchPage(nextUrl, redirectsLeft - 1);
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        if (!res.location || hop === redirectsLeft) return '';
+        currentUrl = new URL(res.location, target.url).toString();
+        continue;
+      }
+
+      if (res.statusCode < 200 || res.statusCode >= 300) return '';
+      return res.body;
     }
-
-    if (!res.ok) return '';
-    return await readLimitedText(res);
+    return '';
   } catch {
     return '';
   }
@@ -191,6 +314,17 @@ async function verifyWithReoon(email: string): Promise<{ status: string; rawOk: 
   }
 }
 
+function determineResearchOutcome(params: {
+  line: string;
+  requireReview: boolean;
+  reoonVerifiedSafe: boolean;
+}): { ok: boolean; outcome: 'READY' | 'REVIEW' } {
+  const ok = Boolean(params.line) && !/^SKIP/i.test(params.line);
+  const outcome: 'READY' | 'REVIEW' =
+    ok && !params.requireReview && params.reoonVerifiedSafe ? 'READY' : 'REVIEW';
+  return { ok, outcome };
+}
+
 async function generateAiLine(text: string, requestedModel?: string): Promise<string> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !aiClient) {
@@ -217,16 +351,45 @@ async function generateAiLine(text: string, requestedModel?: string): Promise<st
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/status', (_req, res) => {
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       reoonConfigured: Boolean(process.env.REOON_KEY),
+      appPasswordRequired: Boolean(process.env.APP_PASSWORD) || IS_PROD,
     });
   });
 
   app.post('/api/research', async (req, res) => {
+    const configuredPassword = process.env.APP_PASSWORD || '';
+    if (IS_PROD && !configuredPassword) {
+      return res.status(503).json({
+        error: 'APP_PASSWORD is not configured on the server. Research requests are disabled in production until it is set.',
+      });
+    }
+
+    if (configuredPassword) {
+      const suppliedPassword = String(req.get('x-app-password') || '');
+      if (!suppliedPassword || !constantTimeEquals(configuredPassword, suppliedPassword)) {
+        return res.status(401).json({
+          error: 'Valid app password required. Enter it in Settings.',
+        });
+      }
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = checkRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      return res.status(429).json({
+        error: `Rate limit exceeded (30 requests per hour per IP). Try again in about ${Math.ceil(
+          rate.retryAfterSec / 60
+        )} minutes.`,
+      });
+    }
+
     try {
       const body = req.body as {
         website?: string;
@@ -254,7 +417,7 @@ async function startServer() {
         text = stripHtmlToText(pastedText);
       } else {
         try {
-          await validatePublicUrl(rawSite);
+          await resolveAndValidatePublicUrl(rawSite);
         } catch (err) {
           return res.status(400).json({
             error: err instanceof Error ? err.message : 'Website URL is not allowed.',
@@ -300,6 +463,8 @@ async function startServer() {
       }
 
       let verificationNote = 'verify: skipped (REOON_KEY unset)';
+      let reoonVerifiedSafe = false;
+
       if (process.env.REOON_KEY) {
         const reoon = await verifyWithReoon(email);
         if (!reoon.rawOk) {
@@ -322,21 +487,27 @@ async function startServer() {
             notes: `verify: ${reoon.status}`,
           });
         }
+        reoonVerifiedSafe = true;
         verificationNote = 'verify: safe';
       }
 
       const line = await generateAiLine(text, body?.model);
-      const ok = Boolean(line) && !/^SKIP/i.test(line);
-      const outcome = ok && !requireReview ? 'READY' : 'REVIEW';
+      const { ok, outcome } = determineResearchOutcome({
+        line,
+        requireReview,
+        reoonVerifiedSafe,
+      });
 
       return res.json({
         outcome,
         email,
         verification: verificationNote,
         ai_line: ok ? line : '',
-        message: ok
-          ? `Drafted personalized line and routed to ${outcome}.`
-          : 'Gemini returned SKIP (insufficient operational detail). Routed to REVIEW.',
+        message: !ok
+          ? 'Gemini returned SKIP (insufficient operational detail). Routed to REVIEW.'
+          : !reoonVerifiedSafe
+          ? 'Drafted personalized line and routed to REVIEW (Reoon verification is required for auto-READY).'
+          : `Drafted personalized line and routed to ${outcome}.`,
         notes: verificationNote,
       });
     } catch (err) {

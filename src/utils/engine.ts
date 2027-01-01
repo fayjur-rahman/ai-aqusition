@@ -4,6 +4,7 @@ import {
   type InboxMessage,
   type Lead,
   type LeadStatus,
+  type SendLogEntry,
   type SuppressionEntry,
 } from '../types';
 
@@ -255,6 +256,40 @@ export function evaluateSequenceQueue(
   return { eligible, skipped, candidatesCount: candidates.length };
 }
 
+export function buildDryRunLogs(
+  eligible: Lead[],
+  config: Pick<EngineConfig, 'MY_NAME' | 'PORTFOLIO' | 'POSTAL_ADDRESS'>,
+  timestamp: string
+): SendLogEntry[] {
+  return eligible.map((lead, idx) => {
+    const step = Number(lead.step || 0);
+    const msg = buildEmailMessage(lead, step, config);
+    return {
+      id: `${lead.lead_id}-${Date.now()}-${step}-${idx}`,
+      timestamp,
+      lead_id: lead.lead_id,
+      company: lead.company,
+      email: lead.email,
+      step: step + 1,
+      mode: 'DRY_RUN',
+      subject: msg.subject,
+      body: msg.body,
+    };
+  });
+}
+
+export function resolveResearchOutcome(params: {
+  line: string;
+  requireReview: boolean;
+  reoonVerifiedSafe: boolean;
+}): { ok: boolean; outcome: 'READY' | 'REVIEW' } {
+  const trimmed = String(params.line || '').trim();
+  const ok = Boolean(trimmed) && !/^SKIP/i.test(trimmed);
+  const outcome: 'READY' | 'REVIEW' =
+    ok && !params.requireReview && params.reoonVerifiedSafe ? 'READY' : 'REVIEW';
+  return { ok, outcome };
+}
+
 function escapeCsvValue(raw: string): string {
   const safe = sanitizeFormulaCell(raw);
   if (/[",\n\r]/.test(safe)) {
@@ -322,7 +357,31 @@ const VALID_STATUSES = new Set<LeadStatus>([
   'UNSUB',
 ]);
 
-export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] } {
+export interface CsvImportSkippedSummary {
+  total: number;
+  duplicatesInFile: number;
+  duplicatesExisting: number;
+  suppressed: number;
+  empty: number;
+}
+
+export interface CsvImportOptions {
+  existingEmails?: Iterable<string>;
+  suppressedEmails?: Iterable<string>;
+}
+
+export function parseLeadsCsv(
+  text: string,
+  options?: CsvImportOptions
+): { leads: Lead[]; errors: string[]; skipped: CsvImportSkippedSummary } {
+  const skipped: CsvImportSkippedSummary = {
+    total: 0,
+    duplicatesInFile: 0,
+    duplicatesExisting: 0,
+    suppressed: 0,
+    empty: 0,
+  };
+
   const lines = String(text || '')
     .replace(/\r\n/g, '\n')
     .split('\n')
@@ -330,7 +389,11 @@ export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] }
     .filter((l) => l.trim().length > 0);
 
   if (lines.length < 2) {
-    return { leads: [], errors: ['CSV needs a header row and at least one lead row.'] };
+    return {
+      leads: [],
+      errors: ['CSV needs a header row and at least one lead row.'],
+      skipped,
+    };
   }
 
   const headers = splitCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
@@ -341,9 +404,27 @@ export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] }
     return {
       leads: [],
       errors: ['Missing required header columns. Include at least "company" or "website".'],
+      skipped,
     };
   }
 
+  const existingSet = new Set<string>();
+  if (options?.existingEmails) {
+    for (const email of options.existingEmails) {
+      const normalized = String(email || '').trim().toLowerCase();
+      if (normalized) existingSet.add(normalized);
+    }
+  }
+
+  const suppressedSet = new Set<string>();
+  if (options?.suppressedEmails) {
+    for (const email of options.suppressedEmails) {
+      const normalized = String(email || '').trim().toLowerCase();
+      if (normalized) suppressedSet.add(normalized);
+    }
+  }
+
+  const seenInFile = new Set<string>();
   const leads: Lead[] = [];
   const errors: string[] = [];
 
@@ -357,8 +438,33 @@ export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] }
     const company = get('company');
     const website = get('website');
     if (!company && !website) {
+      skipped.empty += 1;
+      skipped.total += 1;
       errors.push(`Row ${i + 1}: skipped because both company and website are empty.`);
       continue;
+    }
+
+    const email = get('email').toLowerCase();
+    if (email) {
+      if (suppressedSet.has(email)) {
+        skipped.suppressed += 1;
+        skipped.total += 1;
+        errors.push(`Row ${i + 1} (${email}): skipped because it is in Suppression.`);
+        continue;
+      }
+      if (existingSet.has(email)) {
+        skipped.duplicatesExisting += 1;
+        skipped.total += 1;
+        errors.push(`Row ${i + 1} (${email}): skipped because it already exists in Leads.`);
+        continue;
+      }
+      if (seenInFile.has(email)) {
+        skipped.duplicatesInFile += 1;
+        skipped.total += 1;
+        errors.push(`Row ${i + 1} (${email}): skipped as a duplicate within this CSV file.`);
+        continue;
+      }
+      seenInFile.add(email);
     }
 
     const rawStatus = get('status').toUpperCase() as LeadStatus;
@@ -371,7 +477,7 @@ export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] }
       website,
       country: (get('country') || 'US').toUpperCase(),
       first_name: get('first_name'),
-      email: get('email').toLowerCase(),
+      email,
       status,
       ai_line: get('ai_line'),
       step: Number.isFinite(rawStep) && rawStep >= 0 ? Math.min(3, Math.floor(rawStep)) : 0,
@@ -381,7 +487,7 @@ export function parseLeadsCsv(text: string): { leads: Lead[]; errors: string[] }
     });
   }
 
-  return { leads, errors };
+  return { leads, errors, skipped };
 }
 
 function jsString(value: string): string {

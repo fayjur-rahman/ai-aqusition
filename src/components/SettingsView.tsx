@@ -5,14 +5,22 @@ import { generateAppsScript } from '../utils/engine';
 
 interface SettingsViewProps {
   config: EngineConfig;
+  appPassword: string;
+  onChangeAppPassword: (value: string) => void;
+  isDemoData: boolean;
   onChangeConfig: (next: EngineConfig) => void;
-  onResetDemoData: () => void;
+  onLoadDemoData: () => void;
+  onClearDemoData: () => void;
 }
 
 export function SettingsView({
   config,
+  appPassword,
+  onChangeAppPassword,
+  isDemoData,
   onChangeConfig,
-  onResetDemoData,
+  onLoadDemoData,
+  onClearDemoData,
 }: SettingsViewProps) {
   const [tab, setTab] = useState<'config' | 'script'>('config');
   const [copied, setCopied] = useState(false);
@@ -221,24 +229,55 @@ export function SettingsView({
                 className="mt-1 accent-teal-700"
               />
               <span>
-                <span className="block text-sm font-medium text-ink">Enable live step advancement</span>
+                <span className="block text-sm font-medium text-ink">Enable sending in exported Apps Script</span>
                 <span className="block text-xs text-ink-muted">
-                  Off runs dry-run previews only. On writes SEND_ENABLED: true in the exported script and advances steps when you run Sequence here.
+                  Only changes SEND_ENABLED in the exported .gs file. Running Sequence inside this app always creates dry-run previews and never marks leads as sent.
                 </span>
               </span>
             </label>
           </div>
 
-          <div className="pt-4 border-t border-border-hairline flex items-center justify-between">
-            <span className="text-xs text-ink-muted">Changes save automatically to this browser.</span>
-            <button
-              type="button"
-              onClick={onResetDemoData}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset sample data</span>
-            </button>
+          <div className="pt-4 border-t border-border-hairline space-y-2">
+            <label htmlFor="cfg-app-password" className="block text-sm font-medium text-ink">
+              App password (research requests)
+            </label>
+            <input
+              id="cfg-app-password"
+              type="password"
+              autoComplete="off"
+              value={appPassword}
+              onChange={(e) => onChangeAppPassword(e.target.value)}
+              placeholder="Matches server APP_PASSWORD"
+              className="w-full max-w-sm px-3 py-2 text-sm border border-border-hairline rounded-md focus:border-accent focus:outline-none"
+            />
+            <p className="text-xs text-ink-muted">
+              Sent only in the X-App-Password header to /api/research. Stored in memory only and never saved or included in exports.
+            </p>
+          </div>
+
+          <div className="pt-4 border-t border-border-hairline flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-ink-muted">Campaign settings save automatically to this browser.</span>
+            <div className="flex items-center gap-2">
+              {isDemoData ? (
+                <button
+                  type="button"
+                  onClick={onClearDemoData}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 rounded-md hover:bg-red-50 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Clear demo data</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onLoadDemoData}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Load demo data</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       ) : (

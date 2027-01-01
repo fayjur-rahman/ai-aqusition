@@ -19,11 +19,14 @@ import { STATUS_TEXT_CLASS } from './statusStyle';
 
 interface LeadsViewProps {
   leads: Lead[];
+  suppressedEmails: string[];
   eligibleTodayCount: number;
+  isDemoData: boolean;
   onAddLead: (lead: Lead) => void;
   onImportLeads: (leads: Lead[]) => void;
   onUpdateLead: (leadId: string, changes: Partial<Lead>) => void;
   onDeleteLead: (leadId: string) => void;
+  onLoadDemoData: () => void;
   addModalOpen: boolean;
   onCloseAddModal: () => void;
   onOpenAddModal: () => void;
@@ -65,11 +68,14 @@ function downloadTextFile(filename: string, content: string, mime = 'text/csv;ch
 
 export function LeadsView({
   leads,
+  suppressedEmails,
   eligibleTodayCount,
+  isDemoData,
   onAddLead,
   onImportLeads,
   onUpdateLead,
   onDeleteLead,
+  onLoadDemoData,
   addModalOpen,
   onCloseAddModal,
   onOpenAddModal,
@@ -89,6 +95,7 @@ export function LeadsView({
 
   const [csvDraft, setCsvDraft] = useState('');
   const [csvErrors, setCsvErrors] = useState<string[]>([]);
+  const [importNotice, setImportNotice] = useState<string>('');
 
   const selectedLead = useMemo(
     () => leads.find((l) => l.lead_id === selectedLeadId) || null,
@@ -172,12 +179,47 @@ export function LeadsView({
 
   const handleImportSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const { leads: parsed, errors } = parseLeadsCsv(csvDraft);
+    const { leads: parsed, errors, skipped } = parseLeadsCsv(csvDraft, {
+      existingEmails: leads.map((l) => l.email),
+      suppressedEmails,
+    });
+
+    const reasons: string[] = [];
+    if (skipped.duplicatesExisting > 0) {
+      reasons.push(`${skipped.duplicatesExisting} already in Leads`);
+    }
+    if (skipped.duplicatesInFile > 0) {
+      reasons.push(`${skipped.duplicatesInFile} duplicate in file`);
+    }
+    if (skipped.suppressed > 0) {
+      reasons.push(`${skipped.suppressed} in Suppression`);
+    }
+    if (skipped.empty > 0) {
+      reasons.push(`${skipped.empty} empty`);
+    }
+
     if (!parsed.length) {
-      setCsvErrors(errors.length ? errors : ['No valid leads found in CSV.']);
+      setCsvErrors(
+        errors.length
+          ? [
+              skipped.total > 0
+                ? `Skipped ${skipped.total} row${skipped.total === 1 ? '' : 's'} (${reasons.join(', ')}).`
+                : 'No valid leads found in CSV.',
+              ...errors.slice(0, 8),
+            ]
+          : ['No valid leads found in CSV.']
+      );
       return;
     }
+
     onImportLeads(parsed);
+    const skippedSuffix =
+      skipped.total > 0
+        ? ` Skipped ${skipped.total} (${reasons.join(', ')}).`
+        : '';
+    setImportNotice(
+      `Imported ${parsed.length} lead${parsed.length === 1 ? '' : 's'}.${skippedSuffix}`
+    );
     setCsvDraft('');
     setCsvErrors([]);
     setImportOpen(false);
@@ -266,16 +308,39 @@ export function LeadsView({
 
             <button
               type="button"
-              onClick={() =>
-                downloadTextFile('leads-export.csv', serializeLeadsCsv(filteredLeads))
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={isDemoData}
+              onClick={() => {
+                if (isDemoData) return;
+                downloadTextFile('leads-export.csv', serializeLeadsCsv(filteredLeads));
+              }}
+              title={isDemoData ? 'Clear demo data before exporting CSV' : undefined}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               <span>Export CSV</span>
             </button>
           </div>
         </div>
+
+        {importNotice && (
+          <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs text-teal-800 bg-accent-soft border-b border-teal-200">
+            <span>{importNotice}</span>
+            <button
+              type="button"
+              onClick={() => setImportNotice('')}
+              aria-label="Dismiss import summary"
+              className="text-teal-700 hover:text-teal-900 font-medium cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {isDemoData && (
+          <div className="px-4 py-2.5 text-xs text-amber-800 bg-amber-50 border-b border-amber-200">
+            CSV export is disabled while demo data is loaded. Clear demo data to export your own list.
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse min-w-[820px]">
@@ -348,28 +413,43 @@ export function LeadsView({
               {filteredLeads.length === 0 && (
                 <tr>
                   <td colSpan={7} className="py-12 px-4 text-center">
-                    <p className="text-sm font-medium text-ink">No matching leads</p>
-                    <p className="mt-1 text-xs text-ink-muted">
-                      Adjust your search or status filter, or add a new store to the pipeline.
+                    <p className="text-sm font-medium text-ink">
+                      {leads.length === 0 ? 'No leads yet' : 'No matching leads'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearch('');
-                        setStatusFilter('ALL');
-                        if (leads.length === 0) onOpenAddModal();
-                      }}
-                      className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-accent rounded-md hover:bg-accent-hover cursor-pointer"
-                    >
-                      {leads.length === 0 ? (
-                        <>
-                          <Plus className="h-3.5 w-3.5" />
-                          <span>Add first lead</span>
-                        </>
-                      ) : (
-                        <span>Clear filters</span>
+                    <p className="mt-1 text-xs text-ink-muted">
+                      {leads.length === 0
+                        ? 'Add a lead, import a CSV, or load demo data to explore the workflow.'
+                        : 'Adjust your search or status filter, or add a new store to the pipeline.'}
+                    </p>
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch('');
+                          setStatusFilter('ALL');
+                          if (leads.length === 0) onOpenAddModal();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-accent rounded-md hover:bg-accent-hover cursor-pointer"
+                      >
+                        {leads.length === 0 ? (
+                          <>
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Add first lead</span>
+                          </>
+                        ) : (
+                          <span>Clear filters</span>
+                        )}
+                      </button>
+                      {leads.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={onLoadDemoData}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-ink-secondary border border-border-hairline rounded-md hover:bg-surface-subtle hover:text-ink cursor-pointer"
+                        >
+                          <span>Load demo data</span>
+                        </button>
                       )}
-                    </button>
+                    </div>
                   </td>
                 </tr>
               )}

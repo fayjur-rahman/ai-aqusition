@@ -14,6 +14,7 @@ interface ResearchViewProps {
   leads: Lead[];
   config: EngineConfig;
   integrationStatus: ServerIntegrationStatus;
+  appPassword: string;
   researchLogs: ResearchLogEntry[];
   onAppendLog: (entry: ResearchLogEntry) => void;
   onUpdateLead: (leadId: string, changes: Partial<Lead>) => void;
@@ -23,6 +24,7 @@ export function ResearchView({
   leads,
   config,
   integrationStatus,
+  appPassword,
   researchLogs,
   onAppendLog,
   onUpdateLead,
@@ -41,9 +43,13 @@ export function ResearchView({
     newLeads.find((l) => l.lead_id === pastedLeadId) || newLeads[0] || null;
 
   const runResearchRequest = async (lead: Lead, manualText = '') => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (appPassword) {
+      headers['X-App-Password'] = appPassword;
+    }
     const res = await fetch('/api/research', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         website: lead.website,
         existingEmail: lead.email,
@@ -172,6 +178,12 @@ export function ResearchView({
             )}
           </button>
         </div>
+
+        {integrationStatus.appPasswordRequired && !appPassword && (
+          <div className="mt-4 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-4 py-2.5">
+            An app password is required for research requests. Enter it under Settings (kept in memory only).
+          </div>
+        )}
 
         {errorMsg && (
           <div

@@ -122,6 +122,7 @@ export interface InboxMessage {
 export interface ServerIntegrationStatus {
   geminiConfigured: boolean;
   reoonConfigured: boolean;
+  appPasswordRequired: boolean;
 }
 
 export type ActiveView = 'leads' | 'research' | 'sequence' | 'suppression' | 'settings';
