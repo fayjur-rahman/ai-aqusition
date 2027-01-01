@@ -1,0 +1,6 @@
+{
+  "name": "Outreach Ledger",
+  "description": "Client acquisition console for e-commerce store research, Gemini personalization, follow-up sequencing, and Google Apps Script export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
